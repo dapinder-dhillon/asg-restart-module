@@ -1,0 +1,240 @@
+{
+  "Comment": "ASG self-service restart workflow — trigger, wait, validate, notify",
+  "StartAt": "NotifyStarted",
+  "TimeoutSeconds": ${timeout_seconds},
+  "States": {
+
+    "NotifyStarted": {
+      "Type": "${notifications ? "Task" : "Pass"}",
+      %{ if notifications }
+      "Resource": "${notifier_lambda_arn}",
+      "Parameters": {
+        "event_type": "RESTART_REQUESTED",
+        "execution_id.$": "$$.Execution.Id",
+        "environment.$": "$.environment",
+        "reason.$": "$.reason",
+        "requested_by.$": "$.requested_by",
+        "timestamp.$": "$$.Execution.StartTime"
+      },
+      "ResultPath": "$.notify_start_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.notify_error",
+          "Next": "DiscoverASG"
+        }
+      ],
+      %{ endif }
+      "Next": "DiscoverASG"
+    },
+
+    "DiscoverASG": {
+      "Type": "Task",
+      "Resource": "${worker_lambda_arn}",
+      "Parameters": {
+        "action": "discover_asg",
+        "execution_id.$": "$$.Execution.Id",
+        "environment.$": "$.environment"
+      },
+      "ResultPath": "$.asg",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ASGNotFoundError", "MultipleASGsFoundError"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailed"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailed"
+        }
+      ],
+      "Next": "TriggerInstanceRefresh"
+    },
+
+    "TriggerInstanceRefresh": {
+      "Type": "Task",
+      "Resource": "${worker_lambda_arn}",
+      "Parameters": {
+        "action": "start_instance_refresh",
+        "execution_id.$": "$$.Execution.Id",
+        "asg_name.$": "$.asg.asg_name",
+        "environment.$": "$.environment"
+      },
+      "ResultPath": "$.refresh",
+      "Retry": [
+        {
+          "ErrorEquals": ["InstanceRefreshInProgress"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 5,
+          "BackoffRate": 1.0,
+          "Comment": "Another refresh may already be running — keep retrying"
+        },
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailed"
+        }
+      ],
+      "Next": "WaitBeforePoll"
+    },
+
+    "WaitBeforePoll": {
+      "Type": "Wait",
+      "Seconds": ${poll_interval},
+      "Next": "CheckHealth"
+    },
+
+    "CheckHealth": {
+      "Type": "Task",
+      "Resource": "${worker_lambda_arn}",
+      "Parameters": {
+        "action": "check_health",
+        "execution_id.$": "$$.Execution.Id",
+        "asg_name.$": "$.asg.asg_name",
+        "refresh_id.$": "$.refresh.instance_refresh_id",
+        "environment.$": "$.environment"
+      },
+      "ResultPath": "$.health",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "NotifyFailed"
+        }
+      ],
+      "Next": "EvaluateHealth"
+    },
+
+    "EvaluateHealth": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.health.status",
+          "StringEquals": "HEALTHY",
+          "Next": "NotifySuccess"
+        },
+        {
+          "Variable": "$.health.status",
+          "StringEquals": "FAILED",
+          "Next": "NotifyFailed"
+        },
+        {
+          "Variable": "$.health.status",
+          "StringEquals": "CANCELLED",
+          "Next": "NotifyFailed"
+        }
+      ],
+      "Default": "WaitBeforePoll",
+      "Comment": "IN_PROGRESS → loop back; HEALTHY → success; FAILED/CANCELLED → fail"
+    },
+
+    "NotifySuccess": {
+      "Type": "${notifications ? "Task" : "Pass"}",
+      %{ if notifications }
+      "Resource": "${notifier_lambda_arn}",
+      "Parameters": {
+        "event_type": "RESTART_SUCCEEDED",
+        "execution_id.$": "$$.Execution.Id",
+        "environment.$": "$.environment",
+        "requested_by.$": "$.requested_by",
+        "reason.$": "$.reason",
+        "asg_name.$": "$.asg.asg_name",
+        "instances_refreshed.$": "$.health.instances_refreshed",
+        "duration_seconds.$": "$.health.duration_seconds"
+      },
+      "ResultPath": "$.notify_success_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.notify_error",
+          "Next": "Succeeded"
+        }
+      ],
+      %{ endif }
+      "Next": "Succeeded"
+    },
+
+    "Succeeded": {
+      "Type": "Succeed"
+    },
+
+    "NotifyFailed": {
+      "Type": "${notifications ? "Task" : "Pass"}",
+      %{ if notifications }
+      "Resource": "${notifier_lambda_arn}",
+      "Parameters": {
+        "event_type": "RESTART_FAILED",
+        "execution_id.$": "$$.Execution.Id",
+        "environment.$": "$.environment",
+        "requested_by.$": "$.requested_by",
+        "reason.$": "$.reason",
+        "error.$": "$.error"
+      },
+      "ResultPath": "$.notify_failed_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 1.5
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.notify_error",
+          "Next": "Failed"
+        }
+      ],
+      %{ endif }
+      "Next": "Failed"
+    },
+
+    "Failed": {
+      "Type": "Fail",
+      "Error": "RestartFailed",
+      "Cause": "Instance refresh did not complete successfully within the configured timeout"
+    }
+  }
+}
